@@ -1,0 +1,10 @@
+DNS:
+cdn-dns.khoury.northeastern.edu
+HTTP:
+cdn-http3.khoury.northeastern.edu
+cdn-http4.khoury.northeastern.edu
+cdn-http7.khoury.northeastern.edu
+cdn-http11.khoury.northeastern.edu
+cdn-http14.khoury.northeastern.edu
+cdn-http15.khoury.northeastern.edu
+cdn-http16.khoury.northeastern.edu

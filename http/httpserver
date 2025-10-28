@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+
+import argparse, requests
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from typing import Optional, Callable
+from urllib.parse import urlparse
+import hddcache.hddcache as lru
+import gzip
+
+
+DEFAULT_ORIGIN = "http://cs5700cdnorigin.ccs.neu.edu:8080"
+DEFAULT_PORT = 20460
+
+print_method: Optional[Callable] = None
+
+
+# Base server class for the http server
+class Server:
+    origin = None
+
+    # parses args
+    def __init__(self, args):
+        self.port = args.port
+        origin = args.origin
+        if not origin.startswith("http://"):
+            origin = "http://" + origin
+        if not origin.endswith(":8080"):
+            origin = origin + ":8080"
+        __class__.origin = origin
+        global print_method
+        if args.debug:
+            print_method = print
+        else:
+            print_method = lambda s: None
+
+    def run(self):
+        server_address = ('', self.port)
+
+        # when a request is made calls HTTPServer with a custom request handler
+        httpd = HTTPServer(server_address, Handler)
+        httpd.serve_forever()
+
+
+# Custom HTTPRequest handler, checks the cache before fetching a page from the origin server
+class Handler(BaseHTTPRequestHandler):
+
+    def __init__(self, request, client_address, server):
+        super().__init__(request, client_address, server)
+
+    def do_GET(self):
+        log(self.path)
+
+        # responds to the grading beacon with a 204 status
+        if self.path == '/grading/beacon':
+            self.send_response_only(204)
+            self.end_headers()
+            return
+
+        # gets content from the cache module
+        cached_content: bytes = lru.cacheGet(self.path)
+        if cached_content:
+            log(f"found content in cache: {self.path}")
+            self.send_response(200)
+            h = self.headers["Accept-Encoding"]
+            if h is not None and "gzip" in h:
+                self.send_header("Content-Encoding", "gzip")
+                self.end_headers()
+                self.wfile.write(cached_content)
+
+            else:
+                self.end_headers()
+                self.wfile.write(gzip.decompress(cached_content))
+        else:
+
+            # fetches content from the origin server
+            log(f"could not find content in cache: {self.path}")
+            url = urlparse(Server.origin)
+            log(url)
+            combined = url.geturl() + self.path
+            log(combined)
+            response = requests.get(combined, stream=True)
+            log(response.status_code)
+            self.send_response(response.status_code)
+            h = self.headers["Accept-Encoding"]
+            if h is not None and "gzip" in h:
+                self.send_header("Content-Encoding", "gzip")
+                self.end_headers()
+                zipped = gzip.compress(response.content)
+                self.wfile.write(zipped)
+                lru.cachePut(self.path, zipped)
+            else:
+                self.end_headers()
+                self.wfile.write(response.content)
+                lru.cachePut(self.path, gzip.compress(response.content))
+
+# custom log method
+def log(s) -> None:
+    print_method(s)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='dns server')
+    parser.add_argument('-p', dest="port", default=DEFAULT_PORT, type=int,
+                        help="The port number that your HTTP server will bind to")
+    parser.add_argument('-o', dest="origin", default=DEFAULT_ORIGIN, type=str, help="The name of the origin server")
+    parser.add_argument('-d', dest="debug", action='store_true')
+    args = parser.parse_args()
+    http_server = Server(args)
+    http_server.run()

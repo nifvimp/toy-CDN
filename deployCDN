@@ -1,0 +1,101 @@
+#!/bin/bash
+
+# ==========================================================================
+# |                                PARSING                                 |
+# ==========================================================================
+LOPTS=port:,origin:,name:,username:,keyfile:
+OPTS=p:o:n:u:i:
+
+# parse commandline arguments
+PARSED=$(getopt --options=$OPTS --longoptions=$LOPTS --name "$0" -- "$@")
+eval set -- "$PARSED"
+port=- origin=- name=- username=- keyfile=-
+while true; do
+    case "$1" in
+        -p|--port)
+            port="$2"; shift 2
+            ;;
+        -o|--origin)
+            origin="$2"; shift 2
+            ;;
+        -n|--name)
+            name="$2"; shift 2
+            ;;
+        -u|--username)
+            username="$2"; shift 2
+            ;;
+        -i|--keyfile)
+            keyfile="$2"; shift 2
+            ;;
+        --)
+            shift; break
+            ;;
+        *)
+            echo "unexpected option '$1'."
+            exit 1;;
+    esac
+done
+if [[ $# -ne 0 ]]; then
+    echo "No positional arguments expected."
+    exit 1
+fi
+
+# parse hosts from hosts.txt
+declare -A hosts
+
+while IFS= read -r line; do
+    if [[ $line == *:* ]]; then
+        type=$(echo "$line" | cut -d ":" -f 1)
+        type=${type,,}
+        if [[ ! ${hosts[$type]+_} ]]; then
+            hosts["$type"]=""
+        fi
+    else
+        hosts["$type"]+="$line "
+    fi
+done < "hosts.txt"
+
+# ==========================================================================
+# |                                 DEPLOY                                 |
+# ==========================================================================
+# clean
+for dnshost in ${hosts[dns]}; do
+    if ! grep -q "^$dnshost\s" ~/.ssh/known_hosts; then
+        ssh-keyscan $dnshost >> ~/.ssh/known_hosts
+    fi
+    ssh -i "$keyfile" "$username@$dnshost" "screen -XS dns quit; pip uninstall -r requirements.txt; rm -rfv *" &
+done
+
+for httphost in ${hosts[http]}; do
+    if ! grep -q "^$httphost\s" ~/.ssh/known_hosts; then
+        ssh-keyscan $httphost >> ~/.ssh/known_hosts
+    fi
+    ssh -i "$keyfile" "$username@$httphost" "screen -XS http quit; rm -rfv *" &
+done
+wait
+
+# deploy
+for dnshost in ${hosts[dns]}; do
+    if ! grep -q "^$dnshost\s" ~/.ssh/known_hosts; then
+        ssh-keyscan $dnshost >> ~/.ssh/known_hosts
+    fi
+    rsync -Par  -e "ssh -i $keyfile" dns/ "$username@$dnshost:/home/$username" &
+done
+
+for httphost in ${hosts[http]}; do
+    if ! grep -q "^$httphost\s" ~/.ssh/known_hosts; then
+        ssh-keyscan $httphost >> ~/.ssh/known_hosts
+    fi
+    rsync -Par --exclude "http/tests" -e "ssh -i $keyfile" http/ "$username@$httphost:/home/$username" &
+done
+wait
+
+# build
+for dnshost in ${hosts[dns]}; do
+    ssh -i "$keyfile" "$username@$dnshost" "make" &
+done
+
+for httphost in ${hosts[http]}; do
+    ssh -i "$keyfile" "$username@$httphost" "make" &
+done
+wait

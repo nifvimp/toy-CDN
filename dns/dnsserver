@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+
+import argparse, socket, re
+import math
+import random
+from threading import Thread
+from typing import Callable, Dict, Tuple, List, Optional, Any
+
+import requests
+from dnslib import server as libserver, DNSRecord, RR, QTYPE, A, RCODE
+
+httpservers = [
+    'cdn-http3.khoury.northeastern.edu',
+    'cdn-http4.khoury.northeastern.edu',
+    'cdn-http7.khoury.northeastern.edu',
+    'cdn-http11.khoury.northeastern.edu',
+    'cdn-http14.khoury.northeastern.edu',
+    'cdn-http15.khoury.northeastern.edu',
+    'cdn-http16.khoury.northeastern.edu'
+]
+
+print_method: Optional[Callable] = None
+
+
+class DNSServer:
+    def __init__(self, args):
+        self.name = args.name
+        self.port = args.port
+        global print_method
+        if args.debug:
+            print_method = print
+        else:
+            print_method = lambda s: None
+        self.round_robin_count = 0
+        resolver = Resolver(self.name, self.get_best_ip)
+        self.server = libserver.DNSServer(resolver=resolver, port=self.port)
+        self.server_ip_list: List[str] = []
+        self.server_geo_ip: Dict[str, Tuple[int, int]] = {}
+        self.client_best_server_geo: Dict[str, str] = {}
+
+        # fetches location info for all of the http servers
+        for httpserver in httpservers:
+            ip = socket.gethostbyname(httpserver)
+            self.server_ip_list.append(ip)
+            log(ip)
+            location = lookup_ip(ip)
+            if location is not None:
+                self.server_geo_ip[ip] = location
+        log(self.server_geo_ip)
+
+    def run(self):
+        self.server.start()
+
+    # gets the closest ip to the passed in location
+    def get_closest_ip(self, client_location):
+
+        # determines distance using the Haversine formula
+        def get_distance(location1, location2):
+            deglen = 110.25
+            x = location1[0] - location2[0]
+            y = (location1[1] - location2[1]) * math.cos(location2[0])
+            return deglen * math.sqrt(x*x + y*y)
+
+        closest_ip = None
+        min_distance = math.inf
+        for ip, server_location in self.server_geo_ip.items():
+            distance = get_distance(client_location, server_location)
+            if distance < min_distance:
+                log(f"new min distance is {distance}")
+                min_distance = distance
+                closest_ip = ip
+        log(f"choosing ip {closest_ip} with distance {min_distance}")
+        return closest_ip
+
+    # if the client has cached geo ip information that is used, otherwise a random server is returned
+    def get_best_ip(self, client_ip):
+
+        if client_ip in self.client_best_server_geo:
+            log(f"client ip: {client_ip} in dict")
+            log(f"dict: {self.client_best_server_geo}")
+            return self.client_best_server_geo[client_ip]
+        else:
+            if self.server_geo_ip:
+                thread = Thread(target=self.add_client_geo_ip, args=(client_ip,))
+                thread.start()
+            return random.choice(self.server_ip_list)
+
+    # looks up the client's ip address and adds the closest server to the dict
+    def add_client_geo_ip(self, client_ip):
+        location = lookup_ip(client_ip)
+        if location is not None:
+            ip = self.get_closest_ip(location)
+            if ip is not None:
+                self.client_best_server_geo[client_ip] = ip
+
+
+# Custom dns Resolver
+class Resolver(libserver.BaseResolver):
+    def __init__(self, name, get_next_ip: Callable):
+        super().__init__()
+        self.name = name
+        self.get_best_ip = get_next_ip
+        name_regex = self.name.replace('.', '\\.')
+        self.name_regex = (r'^(.*?\.%s|%s)(\.|\b)'
+                           % (name_regex, name_regex))
+
+    # uses the passed in get_best_ip method to return the best ip address to the client
+    def resolve(self, request: DNSRecord, handler: libserver.DNSHandler):
+        reply = request.reply()
+        qname = request.q.qname
+        qtype = QTYPE[request.q.qtype]
+        if qtype != 'A':
+            reply.header.code = RCODE.NOTIMP
+            return reply
+
+        if not re.match(self.name_regex, str(qname)):
+            reply.header.code = RCODE.NXDOMAIN
+            return reply
+
+        client_ip = handler.client_address[0]
+        server_address = self.get_best_ip(client_ip)
+        rr = RR(self.name, QTYPE.A, rdata=A(server_address), ttl=100)
+        reply.add_answer(rr)
+        return reply
+
+
+# fetches the geo ip coordinates for a given ip address
+def lookup_ip(ip: str) -> Optional[Tuple[Any, Any]]:
+    url = "http://ip-api.com/json/" + ip
+    response = requests.get(url)
+    if response.status_code == 200:
+        j = response.json()
+        if j['status'] != 'fail':
+            log(j)
+            lat = j['lat']
+            lon = j['lon']
+            log(f"found location: {lat}, {lon} for ip {ip}")
+            return lat, lon
+    log(f"error looking up geoip {ip}")
+    return None
+
+
+# custom log method
+def log(s) -> None:
+    print_method(s)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='dns server')
+    parser.add_argument('-n', dest="name", type=str,
+                        help="The the CDN-specific name")
+    parser.add_argument('-p', dest="port", type=int,
+                        help="The port number that your DNS server will bind to")
+    parser.add_argument('-d', dest="debug", action='store_true')
+    args = parser.parse_args()
+    dns_server = DNSServer(args)
+    dns_server.run()
